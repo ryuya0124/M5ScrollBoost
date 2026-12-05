@@ -89,13 +89,11 @@ private struct DisplayInfo {
     var isTarget: Bool {
         guard CGDisplayIsBuiltin(id) == 0 else { return false }
 
-        let isFiveK = pixelWidth >= 5_000 && pixelHeight >= 2_800
         let isHighRefresh = refreshRate >= 100
         let isStudioDisplayXDR = name.localizedCaseInsensitiveContains("Studio Display XDR")
 
-        // Some adaptive modes report 0 Hz through CoreGraphics. Keep the exact
-        // Studio Display XDR name as a fallback, while requiring 5K dimensions.
-        return isFiveK && (isHighRefresh || (refreshRate == 0 && isStudioDisplayXDR))
+        // CoreGraphics can report 0 Hz for adaptive Studio Display XDR modes.
+        return isHighRefresh || (refreshRate == 0 && isStudioDisplayXDR)
     }
 
     var summary: String {
@@ -480,7 +478,7 @@ final class BoostController: ObservableObject {
         guard canBoost(displays: displays) else { return }
         guard let pointerDisplay = display(at: point, from: displays), pointerDisplay.isTarget else {
             if !isBoosting {
-                statusText = "Ready — scroll on the external 5K display"
+                statusText = "Ready — scroll on a high-refresh external display"
             }
             return
         }
@@ -554,7 +552,7 @@ final class BoostController: ObservableObject {
         }
 
         guard displays.contains(where: \.isTarget) else {
-            stopBoost(status: "No external 5K high-refresh display detected")
+            stopBoost(status: "No high-refresh external display detected")
             return false
         }
 
@@ -617,7 +615,7 @@ final class BoostController: ObservableObject {
         if let target = displays.first(where: \.isTarget) {
             displayText = target.summary
         } else {
-            displayText = "No external 5K 100+ Hz display detected"
+            displayText = "No external 100+ Hz display detected"
         }
     }
 }

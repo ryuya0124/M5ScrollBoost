@@ -1,11 +1,12 @@
 # M5 Scroll Boost
 
-Current version: **1.0 (experimental)**.
+Current version: **1.0 (experimental, fork build 101)**.
 
 An experimental macOS menu-bar workaround for scrolling stutter on external
-5K displays at high refresh rates. It submits repeated short Metal workloads
-while scrolling. It does not directly set GPU
-clocks or make permanent system changes.
+displays at high refresh rates. This fork of
+[fwedbo/M5ScrollBoost](https://github.com/fwedbo/M5ScrollBoost) removes the
+minimum resolution and keeps the 100 Hz threshold. It submits repeated short
+Metal workloads while scrolling.
 
 This project grew out of testing an M5 Pro MacBook Pro with an Apple Studio
 Display XDR at 5120 × 2880 and fixed 120 Hz. Improvement depends on the workload
@@ -16,8 +17,8 @@ The app does **not** check that the processor is an M5.
 
 - Apple silicon Mac; macOS 26 or 27; the build script targets arm64 with macOS 26 as its minimum.
 - Apple's Command Line Tools or Xcode with the Swift compiler.
-- AC power and a qualifying external display: at least 5000 × 2800 pixels and
-  a reported refresh rate of 100 Hz or more. Studio Display XDR also qualifies
+- AC power and an external display with a reported refresh rate of 100 Hz or
+  more. Studio Display XDR also qualifies
   when CoreGraphics reports 0 Hz (unknown/adaptive). A reported 60 Hz does not
   qualify, even for that display name.
 
@@ -89,10 +90,7 @@ every 750 ms. This value is not display frame time, GPU frequency, total
 utilization, or a power measurement.
 
 The app stops submitting GPU work when no qualifying external display is
-connected. Disconnecting the Studio Display XDR therefore stops the workload,
-unless another qualifying external display is connected. Other external 5K
-displays at 100 Hz or higher can also qualify. The menu-bar app remains open
-and monitors for display changes.
+connected. The menu-bar app remains open and monitors for display changes.
 
 The app pauses on battery, serious or critical thermal pressure, and display
 sleep. It uses a global scroll-wheel monitor; it does not modify or record
@@ -115,6 +113,33 @@ Recorded testing of the Gentle blit workload used the following setup:
 - Apple Studio Display XDR, 27-inch, 5120 × 2880, fixed 120 Hz, with an
   Apple-supplied Thunderbolt cable.
 - macOS 26.6.2 and macOS 27.0.1; the app is currently running on 27.0.1.
+
+### 4K at 160 Hz on an M5 Max
+
+Tested on an M5 Max with macOS 27.2.1 and AC power. Both external monitors
+used fixed 160 Hz with a macOS rendering size of 4608 × 2592. A local test
+harness ran the upstream Gentle Metal workload during the on trials. Each
+condition was repeated three times per monitor in Chrome 158, with the same
+local page scrolled for about four seconds per trial. A delayed interval was
+at least 9.375 ms (1.5 × the 6.25 ms refresh period). Counts are based on
+Chrome's `Display::FrameDisplayed` timestamps.
+
+| Monitor | Off | Gentle |
+| --- | ---: | ---: |
+| 27C2A Pro | 27 / 1,697 (1.59%) | 0 / 1,724 (0.00%) |
+| M27P6 | 21 / 1,706 (1.23%) | 1 / 1,724 (0.06%) |
+
+A separate AppKit scroll test counted gaps between display-link callbacks
+using the same threshold, with two trials per condition. The results varied by
+monitor.
+
+| Monitor | Off | Gentle |
+| --- | ---: | ---: |
+| 27C2A Pro | 76 / 968 (7.85%) | 102 / 950 (10.74%) |
+| M27P6 | 58 / 996 (5.82%) | 52 / 1,005 (5.17%) |
+
+These short trials cover one Mac, two displays, and the listed workloads.
+GPU frequency, power draw, and the physical panel output were unmeasured.
 
 ## Scroll Replay companion app
 
