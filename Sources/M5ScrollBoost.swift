@@ -79,27 +79,66 @@ enum BoostStrength: String, CaseIterable, Identifiable {
     }
 }
 
-private struct DisplayInfo {
+struct DisplayInfo: Equatable {
     let id: CGDirectDisplayID
+    let frame: NSRect
     let name: String
     let pixelWidth: Int
     let pixelHeight: Int
     let refreshRate: Double
+    let isBuiltin: Bool
+    let isTarget: Bool
+    let summary: String
 
-    var isTarget: Bool {
-        guard CGDisplayIsBuiltin(id) == 0 else { return false }
+    init(
+        id: CGDirectDisplayID,
+        frame: NSRect,
+        name: String,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        refreshRate: Double,
+        isBuiltin: Bool
+    ) {
+        self.id = id
+        self.frame = frame
+        self.name = name
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.refreshRate = refreshRate
+        self.isBuiltin = isBuiltin
 
         let isHighRefresh = refreshRate >= 100
         let isStudioDisplayXDR = name.localizedCaseInsensitiveContains("Studio Display XDR")
 
-        // CoreGraphics can report 0 Hz for adaptive Studio Display XDR modes.
-        return isHighRefresh || (refreshRate == 0 && isStudioDisplayXDR)
-    }
+        // CoreGraphics は可変リフレッシュレートの Studio Display XDR モードで 0 Hz を返すことがある。
+        self.isTarget = !isBuiltin && (isHighRefresh || (refreshRate == 0 && isStudioDisplayXDR))
 
-    var summary: String {
         let rate = refreshRate > 0 ? String(format: "%.0f Hz", refreshRate) : "adaptive rate"
-        return "\(name): \(pixelWidth)×\(pixelHeight), \(rate)"
+        self.summary = "\(name): \(pixelWidth)×\(pixelHeight), \(rate)"
     }
+}
+
+protocol BoostEngineControlling: AnyObject {
+    func setTelemetryHandler(_ handler: @escaping (Double) -> Void)
+    func start(strength requestedStrength: BoostStrength)
+    func updateStrength(_ requestedStrength: BoostStrength)
+    func stop()
+}
+
+struct BoostEnvironment {
+    var displays: () -> [DisplayInfo]
+    var isUsingACPower: () -> Bool
+    var thermalState: () -> ProcessInfo.ThermalState
+    var mouseLocation: () -> NSPoint
+    var nowNanoseconds: () -> UInt64
+
+    static let live = BoostEnvironment(
+        displays: BoostController.systemDisplayInfos,
+        isUsingACPower: BoostController.systemIsUsingACPower,
+        thermalState: { ProcessInfo.processInfo.thermalState },
+        mouseLocation: { NSEvent.mouseLocation },
+        nowNanoseconds: { DispatchTime.now().uptimeNanoseconds }
+    )
 }
 
 private enum MetalBoostError: LocalizedError {
@@ -128,7 +167,7 @@ private enum MetalBoostError: LocalizedError {
 /// Keeps a few short command buffers queued instead of submitting one long
 /// dispatch. The GPU can yield at command-buffer boundaries frequently, which
 /// reduces the chance of blocking WindowServer for an entire 8.33 ms frame.
-private final class MetalBoostEngine {
+private final class MetalBoostEngine: BoostEngineControlling {
     private static let shaderSource = """
     #include <metal_stdlib>
     using namespace metal;
@@ -346,16 +385,24 @@ private final class MetalBoostEngine {
 
 final class BoostController: ObservableObject {
     static let appVersion = "v1.0"
+    static let defaultBurstTailNanoseconds: UInt64 = 900_000_000
+
     @Published var mode: BoostMode {
         didSet {
-            UserDefaults.standard.set(mode.rawValue, forKey: "boostMode")
+            guard mode != oldValue else { return }
+            if persistPreferences {
+                UserDefaults.standard.set(mode.rawValue, forKey: "boostMode")
+            }
             reevaluate()
         }
     }
 
     @Published var strength: BoostStrength {
         didSet {
-            UserDefaults.standard.set(strength.rawValue, forKey: "boostStrength")
+            guard strength != oldValue else { return }
+            if persistPreferences {
+                UserDefaults.standard.set(strength.rawValue, forKey: "boostStrength")
+            }
             engine?.updateStrength(strength)
         }
     }
@@ -365,39 +412,92 @@ final class BoostController: ObservableObject {
     @Published private(set) var displayText = "Checking displays…"
     @Published private(set) var timingText = ""
 
-    private var engine: MetalBoostEngine?
+    private let environment: BoostEnvironment
+    private let persistPreferences: Bool
+    private let burstTailNanoseconds: UInt64
+
+    private var engine: BoostEngineControlling?
     private var engineError: String?
     private var scrollMonitor: Any?
-    private var stopBurstWorkItem: DispatchWorkItem?
+    private var burstTimer: DispatchSourceTimer?
+    private var burstTimerScheduled = false
+    private var burstDeadlineNanoseconds: UInt64 = 0
     private var refreshTimer: Timer?
     private var notificationTokens: [NSObjectProtocol] = []
+    private var powerSourceRunLoopSource: CFRunLoopSource?
+
+    // スクロールイベント経路での同期 IPC を避けるためのキャッシュ状態。
+    private var cachedDisplays: [DisplayInfo] = []
+    private var hasTargetDisplay = false
+    private var isOnACPower = false
+    private var thermalState: ProcessInfo.ThermalState = .nominal
     private var screensAreAwake = true
-    private let burstTailSeconds = 0.9
 
-    init() {
+    convenience init() {
         let defaults = UserDefaults.standard
-        self.mode = BoostMode.restored(from: defaults.string(forKey: "boostMode"))
-        self.strength = BoostStrength.restored(from: defaults.string(forKey: "boostStrength"))
-        defaults.set(mode.rawValue, forKey: "boostMode")
-        defaults.set(strength.rawValue, forKey: "boostStrength")
+        let restoredMode = BoostMode.restored(from: defaults.string(forKey: "boostMode"))
+        let restoredStrength = BoostStrength.restored(from: defaults.string(forKey: "boostStrength"))
+        defaults.set(restoredMode.rawValue, forKey: "boostMode")
+        defaults.set(restoredStrength.rawValue, forKey: "boostStrength")
 
+        let createdEngine: BoostEngineControlling?
+        let createdError: String?
         do {
-            let createdEngine = try MetalBoostEngine()
-            self.engine = createdEngine
-            createdEngine.setTelemetryHandler { [weak self] milliseconds in
-                DispatchQueue.main.async { [weak self] in
-                    self?.timingText = String(format: "Metal batch: %.2f ms average", milliseconds)
-                }
-            }
+            createdEngine = try MetalBoostEngine()
+            createdError = nil
         } catch {
-            self.engineError = error.localizedDescription
+            createdEngine = nil
+            createdError = error.localizedDescription
         }
 
-        installEventMonitor()
-        installNotifications()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            self?.reevaluate(periodic: true)
+        self.init(
+            mode: restoredMode,
+            strength: restoredStrength,
+            engine: createdEngine,
+            engineError: createdError,
+            environment: .live,
+            burstTailNanoseconds: Self.defaultBurstTailNanoseconds,
+            persistPreferences: true,
+            installSystemObservers: true
+        )
+    }
+
+    init(
+        mode: BoostMode,
+        strength: BoostStrength,
+        engine: BoostEngineControlling?,
+        engineError: String?,
+        environment: BoostEnvironment,
+        burstTailNanoseconds: UInt64 = BoostController.defaultBurstTailNanoseconds,
+        persistPreferences: Bool = false,
+        installSystemObservers: Bool = false
+    ) {
+        self.mode = mode
+        self.strength = strength
+        self.engine = engine
+        self.engineError = engineError
+        self.environment = environment
+        self.burstTailNanoseconds = burstTailNanoseconds
+        self.persistPreferences = persistPreferences
+
+        engine?.setTelemetryHandler { [weak self] milliseconds in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isBoosting else { return }
+                self.setTimingText(String(format: "Metal batch: %.2f ms average", milliseconds))
+            }
         }
+
+        if installSystemObservers {
+            installEventMonitor()
+            installNotifications()
+            installPowerSourceObserver()
+            let timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+                self?.reevaluate(periodic: true)
+            }
+            timer.tolerance = 0.2
+            refreshTimer = timer
+        }
+
         reevaluate()
     }
 
@@ -406,7 +506,14 @@ final class BoostController: ObservableObject {
             NSEvent.removeMonitor(scrollMonitor)
         }
         refreshTimer?.invalidate()
-        stopBurstWorkItem?.cancel()
+        if let burstTimer {
+            burstTimer.setEventHandler {}
+            burstTimer.cancel()
+        }
+        if let powerSourceRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), powerSourceRunLoopSource, .commonModes)
+            CFRunLoopSourceInvalidate(powerSourceRunLoopSource)
+        }
         for token in notificationTokens {
             NotificationCenter.default.removeObserver(token)
             NSWorkspace.shared.notificationCenter.removeObserver(token)
@@ -426,24 +533,36 @@ final class BoostController: ObservableObject {
     }
 
     func quit() {
+        cancelBurstTimer()
         engine?.stop()
         NSApplication.shared.terminate(nil)
     }
 
     private func installEventMonitor() {
         scrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self, self.mode == .onScroll else { return }
             guard abs(event.scrollingDeltaX) + abs(event.scrollingDeltaY) > 0 else { return }
-            self?.handleScroll(at: NSEvent.mouseLocation)
+            self.handleScroll(at: self.environment.mouseLocation())
         }
     }
 
     private func installNotifications() {
+        // ディスプレイ構成・モード・配置の変更を即時反映する。
+        let screenToken = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleScreenParametersChange()
+        }
+        notificationTokens.append(screenToken)
+
         let thermalToken = NotificationCenter.default.addObserver(
             forName: ProcessInfo.thermalStateDidChangeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.reevaluate()
+            self?.handleThermalStateChange()
         }
         notificationTokens.append(thermalToken)
 
@@ -453,8 +572,7 @@ final class BoostController: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.screensAreAwake = false
-            self?.stopBoost(status: "Paused while displays sleep")
+            self?.handleScreensDidSleep()
         }
         notificationTokens.append(sleepToken)
 
@@ -463,95 +581,167 @@ final class BoostController: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.screensAreAwake = true
-            self?.reevaluate()
+            self?.handleScreensDidWake()
         }
         notificationTokens.append(wakeToken)
     }
 
-    private func handleScroll(at point: NSPoint) {
+    private func installPowerSourceObserver() {
+        // AC / バッテリー切替をメイン RunLoop で即時検知する。
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        if let source = IOPSNotificationCreateRunLoopSource({ context in
+            guard let context else { return }
+            let controller = Unmanaged<BoostController>.fromOpaque(context).takeUnretainedValue()
+            controller.handlePowerSourceChange()
+        }, context)?.takeRetainedValue() {
+            powerSourceRunLoopSource = source
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+    }
+
+    func handleScroll(at point: NSPoint) {
         guard mode == .onScroll else { return }
+        guard ensureCanBoostFromCache() else { return }
 
-        let displays = displayInfos()
-        updateDisplayText(from: displays)
-
-        guard canBoost(displays: displays) else { return }
-        guard let pointerDisplay = display(at: point, from: displays), pointerDisplay.isTarget else {
+        guard let pointerDisplay = display(at: point, from: cachedDisplays), pointerDisplay.isTarget else {
             if !isBoosting {
-                statusText = "Ready — scroll on a high-refresh external display"
+                setStatusText("Ready — scroll on a high-refresh external display")
             }
             return
         }
 
-        startBoost(status: "Boosting while scrolling")
-        stopBurstWorkItem?.cancel()
+        let now = environment.nowNanoseconds()
+        burstDeadlineNanoseconds = now &+ burstTailNanoseconds
 
-        let workItem = DispatchWorkItem { [weak self] in
-            guard let self, self.mode == .onScroll else { return }
-            self.stopBoost(status: "Ready — waiting for scrolling")
+        if !isBoosting {
+            startBoost(status: "Boosting while scrolling")
         }
-        stopBurstWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + burstTailSeconds, execute: workItem)
+
+        if !burstTimerScheduled {
+            scheduleBurstTimer(for: burstDeadlineNanoseconds, now: now)
+        }
+    }
+
+    func handleScreenParametersChange() {
+        let displaysChanged = refreshDisplays()
+        evaluateState(periodic: true, displaysChanged: displaysChanged)
+    }
+
+    func handlePowerSourceChange() {
+        isOnACPower = environment.isUsingACPower()
+        evaluateState(periodic: true)
+    }
+
+    func handleThermalStateChange() {
+        thermalState = environment.thermalState()
+        evaluateState(periodic: true)
+    }
+
+    func handleScreensDidSleep() {
+        screensAreAwake = false
+        cancelBurstTimer()
+        stopBoost(status: "Paused while displays sleep")
+    }
+
+    func handleScreensDidWake() {
+        screensAreAwake = true
+        reevaluate()
     }
 
     private func reevaluate(periodic: Bool = false) {
-        let displays = displayInfos()
-        updateDisplayText(from: displays)
+        let displaysChanged = refreshEnvironmentSnapshot()
+        evaluateState(periodic: periodic, displaysChanged: displaysChanged)
+    }
 
+    @discardableResult
+    private func refreshEnvironmentSnapshot() -> Bool {
+        let displaysChanged = refreshDisplays()
+        isOnACPower = environment.isUsingACPower()
+        thermalState = environment.thermalState()
+        return displaysChanged
+    }
+
+    @discardableResult
+    private func refreshDisplays() -> Bool {
+        let displays = environment.displays()
+        let changed = displays != cachedDisplays
+        cachedDisplays = displays
+        hasTargetDisplay = displays.contains(where: \.isTarget)
+        updateDisplayText(from: displays)
+        return changed
+    }
+
+    private func evaluateState(periodic: Bool, displaysChanged: Bool = false) {
         if let engineError {
+            cancelBurstTimer()
             stopBoost(status: engineError)
             return
         }
 
         if mode == .off {
-            stopBurstWorkItem?.cancel()
+            cancelBurstTimer()
             stopBoost(status: "Off")
             return
         }
 
-        guard canBoost(displays: displays) else { return }
+        guard ensureCanBoostFromCache() else { return }
 
         switch mode {
         case .off:
             break
         case .onScroll:
             if !periodic {
-                stopBurstWorkItem?.cancel()
+                cancelBurstTimer()
                 stopBoost(status: "Ready — waiting for scrolling")
-            } else if !isBoosting {
-                statusText = "Ready — waiting for scrolling"
+            } else if isBoosting {
+                // 複数ディスプレイ環境でブースト中のディスプレイが対象外になった場合は即座に停止する。
+                if displaysChanged {
+                    let pointerIsTarget = display(at: environment.mouseLocation(), from: cachedDisplays)?.isTarget ?? false
+                    if !pointerIsTarget {
+                        cancelBurstTimer()
+                        stopBoost(status: "Ready — scroll on a high-refresh external display")
+                    }
+                }
+            } else {
+                setStatusText("Ready — waiting for scrolling")
             }
         }
     }
 
-    private func canBoost(displays: [DisplayInfo]) -> Bool {
+    private func ensureCanBoostFromCache() -> Bool {
         guard engineError == nil, engine != nil else {
+            cancelBurstTimer()
             stopBoost(status: engineError ?? "Metal is unavailable.")
             return false
         }
 
         guard screensAreAwake else {
+            cancelBurstTimer()
             stopBoost(status: "Paused while displays sleep")
             return false
         }
 
-        guard isUsingACPower() else {
+        guard isOnACPower else {
+            cancelBurstTimer()
             stopBoost(status: "Paused while running on battery")
             return false
         }
 
-        switch ProcessInfo.processInfo.thermalState {
+        switch thermalState {
         case .serious, .critical:
+            cancelBurstTimer()
             stopBoost(status: "Paused because of thermal pressure")
             return false
         case .nominal, .fair:
             break
         @unknown default:
+            cancelBurstTimer()
             stopBoost(status: "Paused because thermal state is unknown")
             return false
         }
 
-        guard displays.contains(where: \.isTarget) else {
+        guard hasTargetDisplay else {
+            cancelBurstTimer()
             stopBoost(status: "No high-refresh external display detected")
             return false
         }
@@ -559,30 +749,104 @@ final class BoostController: ObservableObject {
         return true
     }
 
-    private func isUsingACPower() -> Bool {
-        // Studio Display XDR normally supplies 140 W to the host. This public
-        // IOKit call returns nil when no external adapter is connected.
-        IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() != nil
+    private func scheduleBurstTimer(for deadline: UInt64, now: UInt64) {
+        let timer: DispatchSourceTimer
+        if let existing = burstTimer {
+            timer = existing
+        } else {
+            let created = DispatchSource.makeTimerSource(queue: .main)
+            created.setEventHandler { [weak self] in
+                self?.handleBurstTimerFired()
+            }
+            created.resume()
+            burstTimer = created
+            timer = created
+        }
+
+        let remainingNanoseconds = deadline > now ? (deadline - now) : 0
+        let delay = min(remainingNanoseconds, UInt64(Int.max))
+        burstTimerScheduled = true
+        timer.schedule(
+            deadline: .now() + .nanoseconds(Int(delay)),
+            repeating: .never,
+            leeway: .milliseconds(10)
+        )
+    }
+
+    private func handleBurstTimerFired() {
+        burstTimerScheduled = false
+        guard mode == .onScroll, isBoosting else {
+            burstDeadlineNanoseconds = 0
+            return
+        }
+
+        let now = environment.nowNanoseconds()
+        if now < burstDeadlineNanoseconds {
+            // スクロール継続により終了期限が延長されているため、残り時間のみ再スケジュールする。
+            scheduleBurstTimer(for: burstDeadlineNanoseconds, now: now)
+            return
+        }
+
+        burstDeadlineNanoseconds = 0
+        stopBoost(status: "Ready — waiting for scrolling")
+    }
+
+    private func cancelBurstTimer() {
+        burstDeadlineNanoseconds = 0
+        guard burstTimerScheduled else { return }
+        burstTimerScheduled = false
+        burstTimer?.schedule(deadline: .distantFuture)
     }
 
     private func startBoost(status: String) {
         guard engineError == nil, let engine else {
+            cancelBurstTimer()
             stopBoost(status: engineError ?? "Metal is unavailable.")
             return
         }
-        engine.start(strength: strength)
-        isBoosting = true
-        statusText = status
+        if !isBoosting {
+            engine.start(strength: strength)
+            setIsBoosting(true)
+        }
+        setStatusText(status)
     }
 
     private func stopBoost(status: String) {
-        engine?.stop()
-        isBoosting = false
-        statusText = status
-        timingText = ""
+        if isBoosting {
+            engine?.stop()
+            setIsBoosting(false)
+        }
+        setStatusText(status)
+        setTimingText("")
     }
 
-    private func displayInfos() -> [DisplayInfo] {
+    private func setIsBoosting(_ value: Bool) {
+        guard isBoosting != value else { return }
+        isBoosting = value
+    }
+
+    private func setStatusText(_ value: String) {
+        guard statusText != value else { return }
+        statusText = value
+    }
+
+    private func setDisplayText(_ value: String) {
+        guard displayText != value else { return }
+        displayText = value
+    }
+
+    private func setTimingText(_ value: String) {
+        guard timingText != value else { return }
+        timingText = value
+    }
+
+    static func systemIsUsingACPower() -> Bool {
+        // Studio Display XDR は通常ホストへ 140 W 給電する。この公開 IOKit API は
+        // 外部電源アダプタ未接続時に nil を返す。
+        IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() != nil
+    }
+
+    static func systemDisplayInfos() -> [DisplayInfo] {
         NSScreen.screens.compactMap { screen in
             guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
                 return nil
@@ -593,29 +857,25 @@ final class BoostController: ObservableObject {
 
             return DisplayInfo(
                 id: displayID,
+                frame: screen.frame,
                 name: screen.localizedName,
                 pixelWidth: displayMode.pixelWidth,
                 pixelHeight: displayMode.pixelHeight,
-                refreshRate: displayMode.refreshRate
+                refreshRate: displayMode.refreshRate,
+                isBuiltin: CGDisplayIsBuiltin(displayID) != 0
             )
         }
     }
 
     private func display(at point: NSPoint, from infos: [DisplayInfo]) -> DisplayInfo? {
-        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) }),
-              let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
-            return nil
-        }
-
-        let id = CGDirectDisplayID(number.uint32Value)
-        return infos.first(where: { $0.id == id })
+        infos.first(where: { NSMouseInRect(point, $0.frame, false) })
     }
 
     private func updateDisplayText(from displays: [DisplayInfo]) {
         if let target = displays.first(where: \.isTarget) {
-            displayText = target.summary
+            setDisplayText(target.summary)
         } else {
-            displayText = "No external 100+ Hz display detected"
+            setDisplayText("No external 100+ Hz display detected")
         }
     }
 }
