@@ -141,6 +141,9 @@ monitor.
 These short trials cover one Mac, two displays, and the listed workloads.
 GPU frequency, power draw, and the physical panel output were unmeasured.
 
+See the [follow-up frame-pacing measurements](Sources/README.md#frame-pacing-on-the-27c2a-pro)
+for the comparison of Gentle with a lower-submission Metal workload.
+
 ## Scroll Replay companion app
 
 [Scroll Replay](Tools/ScrollReplay/README.md) repeats native scroll input in
