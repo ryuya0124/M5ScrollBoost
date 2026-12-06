@@ -67,14 +67,23 @@ enum BoostStrength: String, CaseIterable, Identifiable {
 
     var queuedBufferCount: Int {
         switch self {
-        case .gentle, .balanced: return 3
+        case .gentle, .balanced: return 2
+        }
+    }
+
+    /// コマンドバッファの投入間隔（ナノ秒）。
+    /// 160Hz (6.25ms) より短い間隔で投入することで GPU DVFS を維持しつつ、
+    /// 無制限連打による CPU 高負荷（約 80%）を防ぐ。
+    var submitIntervalNanoseconds: UInt64 {
+        switch self {
+        case .gentle: return 3_000_000    // 約 333 Hz
+        case .balanced: return 4_000_000  // 約 250 Hz
         }
     }
 
     /// Gentle submits a four-byte blit; Balanced uses compute.
-    /// All profiles retain three queued buffers with no sleep between
-    /// submissions. Earlier compute-based Gentle measurements do not
-    /// validate this experimental blit profile.
+    /// Paced submissions keep the GPU awake across high-refresh frames
+    /// without spinning a CPU core on back-to-back completion callbacks.
     var isBlit: Bool {
         switch self {
         case .gentle: return true
@@ -205,6 +214,8 @@ private final class MetalBoostEngine: BoostEngineControlling {
     private var active = false
     private var generation: UInt64 = 0
     private var strength: BoostStrength = .balanced
+    private var inFlightCount = 0
+    private var pacingTimer: DispatchSourceTimer?
     private var sampleTotalMilliseconds = 0.0
     private var sampleCount = 0
     private var sampleWindowStart = DispatchTime.now().uptimeNanoseconds
@@ -255,36 +266,36 @@ private final class MetalBoostEngine: BoostEngineControlling {
     func start(strength requestedStrength: BoostStrength) {
         worker.async { [weak self] in
             guard let self else { return }
-            let laneCountChanged = self.strength.queuedBufferCount != requestedStrength.queuedBufferCount
+            let intervalChanged = self.strength.submitIntervalNanoseconds != requestedStrength.submitIntervalNanoseconds
             self.strength = requestedStrength
 
             if self.active {
-                if laneCountChanged {
-                    self.restartSubmissionLanes()
+                if intervalChanged {
+                    self.startPacingTimer(token: self.generation)
                 }
                 return
             }
 
             self.active = true
+            self.inFlightCount = 0
             self.resetTelemetryWindow()
             self.generation &+= 1
             let token = self.generation
 
-            for _ in 0..<requestedStrength.queuedBufferCount {
-                self.submit(token: token)
-            }
+            self.submit(token: token)
+            self.startPacingTimer(token: token)
         }
     }
 
     func updateStrength(_ requestedStrength: BoostStrength) {
         worker.async { [weak self] in
             guard let self else { return }
-            let laneCountChanged = self.strength.queuedBufferCount != requestedStrength.queuedBufferCount
+            let intervalChanged = self.strength.submitIntervalNanoseconds != requestedStrength.submitIntervalNanoseconds
             self.strength = requestedStrength
             self.resetTelemetryWindow()
 
-            if self.active && laneCountChanged {
-                self.restartSubmissionLanes()
+            if self.active && intervalChanged {
+                self.startPacingTimer(token: self.generation)
             }
         }
     }
@@ -294,17 +305,32 @@ private final class MetalBoostEngine: BoostEngineControlling {
             guard let self, self.active else { return }
             self.active = false
             self.generation &+= 1
+            self.inFlightCount = 0
+            self.stopPacingTimer()
             self.resetTelemetryWindow()
         }
     }
 
-    private func restartSubmissionLanes() {
-        generation &+= 1
-        let token = generation
-
-        for _ in 0..<strength.queuedBufferCount {
-            submit(token: token)
+    private func startPacingTimer(token: UInt64) {
+        stopPacingTimer()
+        let timer = DispatchSource.makeTimerSource(queue: worker)
+        let intervalNs = strength.submitIntervalNanoseconds
+        timer.schedule(
+            deadline: .now() + .nanoseconds(Int(intervalNs)),
+            repeating: .nanoseconds(Int(intervalNs)),
+            leeway: .microseconds(500)
+        )
+        timer.setEventHandler { [weak self] in
+            self?.submit(token: token)
         }
+        pacingTimer = timer
+        timer.resume()
+    }
+
+    private func stopPacingTimer() {
+        pacingTimer?.setEventHandler {}
+        pacingTimer?.cancel()
+        pacingTimer = nil
     }
 
     private func resetTelemetryWindow() {
@@ -315,12 +341,14 @@ private final class MetalBoostEngine: BoostEngineControlling {
 
     private func submit(token: UInt64) {
         guard active, token == generation else { return }
+        let currentStrength = strength
+        // GPU が詰まっているときにコマンドバッファが際限なく積み上がるのを防ぐ。
+        guard inFlightCount < currentStrength.queuedBufferCount else { return }
 
         autoreleasepool {
             guard let commandBuffer = commandQueue.makeCommandBuffer() else {
                 return
             }
-            let currentStrength = strength
 
             if currentStrength.isBlit {
                 guard let encoder = commandBuffer.makeBlitCommandEncoder() else {
@@ -350,6 +378,7 @@ private final class MetalBoostEngine: BoostEngineControlling {
                 encoder.endEncoding()
             }
 
+            inFlightCount += 1
             commandBuffer.addCompletedHandler { [weak self] completedBuffer in
                 guard let self else { return }
                 let milliseconds = max(
@@ -368,6 +397,7 @@ private final class MetalBoostEngine: BoostEngineControlling {
 
     private func completed(token: UInt64, milliseconds: Double) {
         guard active, token == generation else { return }
+        inFlightCount = max(0, inFlightCount - 1)
 
         if milliseconds > 0 {
             sampleTotalMilliseconds += milliseconds
@@ -382,8 +412,6 @@ private final class MetalBoostEngine: BoostEngineControlling {
                 telemetryHandler?(average)
             }
         }
-
-        submit(token: token)
     }
 }
 
