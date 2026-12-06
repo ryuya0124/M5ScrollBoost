@@ -7,6 +7,8 @@ import SwiftUI
 enum BoostMode: String, CaseIterable, Identifiable {
     case off
     case onScroll = "on_scroll"
+    case onActivity = "on_activity"
+    case always
 
     var id: String { rawValue }
 
@@ -14,13 +16,15 @@ enum BoostMode: String, CaseIterable, Identifiable {
         switch self {
         case .off: return "Off"
         case .onScroll: return "On scroll"
+        case .onActivity: return "On scroll & pointer"
+        case .always: return "Always"
         }
     }
 
     static func restored(from value: String?) -> BoostMode {
         if let value, let mode = Self(rawValue: value) { return mode }
-        // Retired modes, including Continuous, migrate to On scroll.
-        return allCases.first(where: { $0.label == value }) ?? .onScroll
+        if value == "Continuous" { return .always }
+        return allCases.first(where: { $0.label == value }) ?? .onActivity
     }
 }
 
@@ -386,12 +390,18 @@ private final class MetalBoostEngine: BoostEngineControlling {
 final class BoostController: ObservableObject {
     static let appVersion = "v1.0"
     static let defaultBurstTailNanoseconds: UInt64 = 900_000_000
+    /// 高ポーリングレート（1000Hz等）のマウス移動イベントで負荷が増えないよう、
+    /// ブースト継続中の期限延長を最小 150ms 間隔に間引く。
+    static let pointerExtendThrottleNanoseconds: UInt64 = 150_000_000
 
     @Published var mode: BoostMode {
         didSet {
             guard mode != oldValue else { return }
             if persistPreferences {
                 UserDefaults.standard.set(mode.rawValue, forKey: "boostMode")
+            }
+            if installSystemObservers {
+                updateEventMonitors()
             }
             reevaluate()
         }
@@ -414,11 +424,14 @@ final class BoostController: ObservableObject {
 
     private let environment: BoostEnvironment
     private let persistPreferences: Bool
+    private let installSystemObservers: Bool
     private let burstTailNanoseconds: UInt64
 
     private var engine: BoostEngineControlling?
     private var engineError: String?
     private var scrollMonitor: Any?
+    private var pointerMonitor: Any?
+    private var lastPointerExtendNanoseconds: UInt64 = 0
     private var burstTimer: DispatchSourceTimer?
     private var burstTimerScheduled = false
     private var burstDeadlineNanoseconds: UInt64 = 0
@@ -479,6 +492,7 @@ final class BoostController: ObservableObject {
         self.environment = environment
         self.burstTailNanoseconds = burstTailNanoseconds
         self.persistPreferences = persistPreferences
+        self.installSystemObservers = installSystemObservers
 
         engine?.setTelemetryHandler { [weak self] milliseconds in
             DispatchQueue.main.async { [weak self] in
@@ -488,7 +502,7 @@ final class BoostController: ObservableObject {
         }
 
         if installSystemObservers {
-            installEventMonitor()
+            updateEventMonitors()
             installNotifications()
             installPowerSourceObserver()
             let timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -502,9 +516,7 @@ final class BoostController: ObservableObject {
     }
 
     deinit {
-        if let scrollMonitor {
-            NSEvent.removeMonitor(scrollMonitor)
-        }
+        removeEventMonitors()
         refreshTimer?.invalidate()
         if let burstTimer {
             burstTimer.setEventHandler {}
@@ -538,12 +550,49 @@ final class BoostController: ObservableObject {
         NSApplication.shared.terminate(nil)
     }
 
-    private func installEventMonitor() {
-        scrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-            guard let self, self.mode == .onScroll else { return }
-            guard abs(event.scrollingDeltaX) + abs(event.scrollingDeltaY) > 0 else { return }
-            self.handleScroll(at: self.environment.mouseLocation())
+    /// 現在のモードに必要なグローバル入力モニターだけを登録し、不要なフック負荷をゼロに保つ。
+    private func updateEventMonitors() {
+        removeEventMonitors()
+        switch mode {
+        case .off, .always:
+            break
+        case .onScroll:
+            scrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self, self.mode == .onScroll else { return }
+                guard abs(event.scrollingDeltaX) + abs(event.scrollingDeltaY) > 0 else { return }
+                self.handleScroll(at: self.environment.mouseLocation())
+            }
+        case .onActivity:
+            scrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self, self.mode == .onActivity else { return }
+                guard abs(event.scrollingDeltaX) + abs(event.scrollingDeltaY) > 0 else { return }
+                self.handlePointerActivity(at: self.environment.mouseLocation(), bypassThrottle: true)
+            }
+            let pointerMask: NSEvent.EventTypeMask = [
+                .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged
+            ]
+            pointerMonitor = NSEvent.addGlobalMonitorForEvents(matching: pointerMask) { [weak self] _ in
+                guard let self, self.mode == .onActivity else { return }
+                let now = self.environment.nowNanoseconds()
+                // ブースト稼働中は最小 150ms 間隔まで延長処理を間引き、1000Hz マウスでも負荷をほぼゼロにする。
+                if self.isBoosting && now &- self.lastPointerExtendNanoseconds < Self.pointerExtendThrottleNanoseconds {
+                    return
+                }
+                self.handlePointerActivity(at: self.environment.mouseLocation(), bypassThrottle: false, now: now)
+            }
         }
+    }
+
+    private func removeEventMonitors() {
+        if let scrollMonitor {
+            NSEvent.removeMonitor(scrollMonitor)
+            self.scrollMonitor = nil
+        }
+        if let pointerMonitor {
+            NSEvent.removeMonitor(pointerMonitor)
+            self.pointerMonitor = nil
+        }
+        lastPointerExtendNanoseconds = 0
     }
 
     private func installNotifications() {
@@ -600,7 +649,11 @@ final class BoostController: ObservableObject {
     }
 
     func handleScroll(at point: NSPoint) {
-        guard mode == .onScroll else { return }
+        guard mode == .onScroll || mode == .onActivity else { return }
+        if mode == .onActivity {
+            handlePointerActivity(at: point, bypassThrottle: true)
+            return
+        }
         guard ensureCanBoostFromCache() else { return }
 
         guard let pointerDisplay = display(at: point, from: cachedDisplays), pointerDisplay.isTarget else {
@@ -615,6 +668,34 @@ final class BoostController: ObservableObject {
 
         if !isBoosting {
             startBoost(status: "Boosting while scrolling")
+        }
+
+        if !burstTimerScheduled {
+            scheduleBurstTimer(for: burstDeadlineNanoseconds, now: now)
+        }
+    }
+
+    /// 高リフレッシュレート外部ディスプレイ上でのスクロール・カーソル移動・ドラッグに応じてブーストを維持する。
+    func handlePointerActivity(at point: NSPoint, bypassThrottle: Bool = false, now providedNow: UInt64? = nil) {
+        guard mode == .onActivity else { return }
+        let now = providedNow ?? environment.nowNanoseconds()
+        if !bypassThrottle && isBoosting && now &- lastPointerExtendNanoseconds < Self.pointerExtendThrottleNanoseconds {
+            return
+        }
+        guard ensureCanBoostFromCache() else { return }
+
+        guard let pointerDisplay = display(at: point, from: cachedDisplays), pointerDisplay.isTarget else {
+            if !isBoosting {
+                setStatusText("Ready — move pointer on a high-refresh external display")
+            }
+            return
+        }
+
+        lastPointerExtendNanoseconds = now
+        burstDeadlineNanoseconds = now &+ burstTailNanoseconds
+
+        if !isBoosting {
+            startBoost(status: "Boosting on pointer activity")
         }
 
         if !burstTimerScheduled {
@@ -689,6 +770,9 @@ final class BoostController: ObservableObject {
         switch mode {
         case .off:
             break
+        case .always:
+            cancelBurstTimer()
+            startBoost(status: "Boosting continuously")
         case .onScroll:
             if !periodic {
                 cancelBurstTimer()
@@ -704,6 +788,21 @@ final class BoostController: ObservableObject {
                 }
             } else {
                 setStatusText("Ready — waiting for scrolling")
+            }
+        case .onActivity:
+            if !periodic {
+                cancelBurstTimer()
+                stopBoost(status: "Ready — waiting for pointer activity")
+            } else if isBoosting {
+                if displaysChanged {
+                    let pointerIsTarget = display(at: environment.mouseLocation(), from: cachedDisplays)?.isTarget ?? false
+                    if !pointerIsTarget {
+                        cancelBurstTimer()
+                        stopBoost(status: "Ready — move pointer on a high-refresh external display")
+                    }
+                }
+            } else {
+                setStatusText("Ready — waiting for pointer activity")
             }
         }
     }
@@ -775,20 +874,24 @@ final class BoostController: ObservableObject {
 
     private func handleBurstTimerFired() {
         burstTimerScheduled = false
-        guard mode == .onScroll, isBoosting else {
+        guard (mode == .onScroll || mode == .onActivity), isBoosting else {
             burstDeadlineNanoseconds = 0
             return
         }
 
         let now = environment.nowNanoseconds()
         if now < burstDeadlineNanoseconds {
-            // スクロール継続により終了期限が延長されているため、残り時間のみ再スケジュールする。
+            // スクロールまたはカーソル移動の継続により終了期限が延長されているため、残り時間のみ再スケジュールする。
             scheduleBurstTimer(for: burstDeadlineNanoseconds, now: now)
             return
         }
 
         burstDeadlineNanoseconds = 0
-        stopBoost(status: "Ready — waiting for scrolling")
+        lastPointerExtendNanoseconds = 0
+        let idleStatus = mode == .onActivity
+            ? "Ready — waiting for pointer activity"
+            : "Ready — waiting for scrolling"
+        stopBoost(status: idleStatus)
     }
 
     private func cancelBurstTimer() {

@@ -1,6 +1,6 @@
 # M5 Scroll Boost
 
-Current version: **1.0 (experimental, fork build 102)**.
+Current version: **1.0 (experimental, fork build 103)**.
 
 An experimental macOS menu-bar workaround for scrolling stutter on external
 displays at high refresh rates. This fork of
